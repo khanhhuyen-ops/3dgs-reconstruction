@@ -39,3 +39,10 @@ The frozen scene `museum-video-v1-04702c7617547b96` has 159 undistorted 1280×72
 | B2 PGSR | 300/300 | 30 | 8.8862 / 0.0843 / 0.7375 |
 
 [Museum commands](tech/museum_usage.md) · [Museum report](../research/reports/museum_bao_cao_tai_tao.md) · [Kaggle prepared scene](https://www.kaggle.com/datasets/vthkhnhhuyn/museum-prepared-video-v1).
+
+## Phase 05 Kaggle pilot
+
+The Kaggle PGSR workflow implements the A0–A5 train-only sparse-anchor ablations and a
+separate full-resolution density budget profile. It can evaluate RGB and attempt CUDA TSDF
+from a verified partial checkpoint. The new profiles are research candidates. Full Kaggle
+timing, rendering gains and mesh quality are pending. [Workflow and evidence](tech/pgsr_improved_kaggle.md)

@@ -1,0 +1,4 @@
+variant: pgsr_sparse_anchor_v0_a3
+experiment: pgsr-ours-v0-a3
+anchor:
+  mode: track

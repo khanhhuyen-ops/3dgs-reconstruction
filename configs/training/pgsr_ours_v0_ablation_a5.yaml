@@ -1,0 +1,4 @@
+variant: pgsr_sparse_anchor_v0_a5
+experiment: pgsr-ours-v0-a5
+anchor:
+  mode: shuffled

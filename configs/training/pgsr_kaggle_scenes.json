@@ -1,0 +1,20 @@
+{
+  "museum": {
+    "slug": "vthkhnhhuyn/museum-prepared-video-v1",
+    "archive": "museum_scene.bundle",
+    "archive_sha256": "42142b3b2fec95f71d62b231cd75a34beb8b86908eef42e72f80fb5f75c2937c",
+    "receipt_sha256": "e95a2321daf16eaff0de84fdb38d3f786ed439026931917e2474f6c7d9415bda",
+    "dataset_id": "museum-video-v1-04702c7617547b96",
+    "video_sha256": "f407eca1d989587c5c350fce42156c235b6e17dedc08c1013fa739d1088d83f2",
+    "split_hash": "563bd500d630082f2a4d4db9723c8df133d2e83ab8090a125d143c74b4ca8f82"
+  },
+  "ignatius": {
+    "slug": "vthkhnhhuyn/ignatius-prepared-video-comparison-v1",
+    "archive": "ignatius_scene.bundle",
+    "archive_sha256": "9c63bc04b70ebd37b354334667ef0cffb05462e5e33d4660ad7755088c90210f",
+    "receipt_sha256": "c84ffe59fd42d76ffd162f5c57690c3eb5588067c7599cee54c579dc91d55bc4",
+    "dataset_id": "ignatius-video-v1-d547d3c6f104fea0",
+    "video_sha256": "244802e503a003b212b2da2e7e2265cc15a97b19ec1933487096f94417132017",
+    "split_hash": "3c5c31e987abe9288d0a38c05efa15c6a238687a9d9c635a51b57667bd92e383"
+  }
+}

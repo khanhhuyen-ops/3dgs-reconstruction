@@ -8,7 +8,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 
 
-def score(run):
+def score(run, *, comparisons=False):
     from src.pgsr.native import initialize
     environment=initialize()
     import numpy as np
@@ -41,6 +41,9 @@ def score(run):
     if metrics.lpips is None: raise RuntimeError(metrics.lpips_error)
     rows=[]
     references=evaluation/'test_reference_png';references.mkdir(exist_ok=False)
+    if comparisons:
+        comparison_dir = evaluation / 'comparison'
+        comparison_dir.mkdir(exist_ok=False)
     with torch.no_grad():
         for iid in split['image_ids']['test']:
             row=metadata[iid]
@@ -53,11 +56,19 @@ def score(run):
             Image.fromarray(target_bytes).save(target_path)
             prediction_path=evaluation/'test_rgb'/f'{iid:06d}.png'
             with Image.open(prediction_path) as prediction:
-                pred=np.array(prediction.convert('RGB'),dtype=np.float32).transpose(2,0,1)/255.
+                prediction_bytes = np.asarray(prediction.convert('RGB'))
+            if comparisons:
+                composite = np.concatenate((target_bytes, prediction_bytes), axis=1)
+                Image.fromarray(composite).save(comparison_dir / f'{iid:06d}.png')
+            pred=prediction_bytes.astype(np.float32).transpose(2,0,1)/255.
             target=target_bytes.astype(np.float32).transpose(2,0,1)/255.
             values=metrics(torch.from_numpy(pred).to('cuda:0'),torch.from_numpy(target).to('cuda:0'))
             rows.append({'image_id':iid,**values,'prediction_sha256':sha256(prediction_path),'reference_sha256':sha256(target_path)})
     report={'status':'SUCCESS','method':'B2_PGSR','split':'test','count':len(rows),'views':rows,
+            'variant':config['variant'],'iterations':original['iterations'],
+            'target_iterations':config['iterations'],'training_status':original.get('training_status'),
+            'training_complete':original['iterations']==config['iterations'],
+            'checkpoint_sha256':original.get('checkpoint_sha256'),
             'mean':{k:float(np.mean([r[k] for r in rows])) for k in ('psnr','ssim','lpips')},
             'color_space':'sRGB [0,1] from rounded uint8 PNG; same B0 evaluation protocol',
             'test_exposure_fit':False,'resolution_divisor':config['resolution'],
@@ -72,4 +83,6 @@ def score(run):
 if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--run',type=Path,required=True)
-    print(score(p.parse_args().run.resolve()))
+    p.add_argument('--comparisons', action='store_true')
+    args = p.parse_args()
+    print(score(args.run.resolve(), comparisons=args.comparisons))

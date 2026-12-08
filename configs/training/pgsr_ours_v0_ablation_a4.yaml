@@ -1,0 +1,10 @@
+variant: pgsr_sparse_anchor_v0_a4
+experiment: pgsr-ours-v0-a4
+anchor:
+  mode: full
+  lambda_max: 0.05
+  start: 7000
+  ramp: 2000
+  huber_delta: 0.1
+  track_length_cap: 10
+  sigma_px: 2.0

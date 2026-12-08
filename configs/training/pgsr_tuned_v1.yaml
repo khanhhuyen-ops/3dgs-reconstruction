@@ -1,0 +1,13 @@
+# A separate full-resolution pilot profile for T4. See docs/tech/pgsr_improved_kaggle.md.
+variant: pgsr_t4_density_budget_v1
+experiment: pgsr-tuned-v1
+validation_interval: 3000
+checkpoint_interval: 3000
+optimizer:
+  densify_until_iter: 12000
+  densify_grad_threshold: 0.00028
+  densify_abs_grad_threshold: 0.00025
+  opacity_cull_threshold: 0.06
+  max_all_points: 2800000
+  max_abs_split_points: 20000
+  multi_view_sample_num: 32768

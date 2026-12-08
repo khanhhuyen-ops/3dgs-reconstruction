@@ -1,0 +1,4 @@
+variant: pgsr_sparse_anchor_v0_a2
+experiment: pgsr-ours-v0-a2
+anchor:
+  mode: error

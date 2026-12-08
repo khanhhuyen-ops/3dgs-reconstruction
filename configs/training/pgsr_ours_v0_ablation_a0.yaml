@@ -1,0 +1,4 @@
+variant: pgsr_sparse_anchor_v0_a0
+experiment: pgsr-ours-v0-a0
+anchor:
+  lambda_max: 0.0

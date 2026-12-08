@@ -1,0 +1,4 @@
+variant: pgsr_sparse_anchor_v0_a1
+experiment: pgsr-ours-v0-a1
+anchor:
+  mode: uniform

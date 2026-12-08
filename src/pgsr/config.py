@@ -1,5 +1,6 @@
 """Versioned official-code PGSR profiles, with explicit project overrides."""
 from copy import deepcopy
+import math
 from pathlib import Path
 import yaml
 
@@ -42,19 +43,51 @@ DEFAULTS = {
     },
 }
 
+ANCHOR_DEFAULTS = {
+    "mode": "full",
+    "lambda_max": 0.05,
+    "start": 7000,
+    "ramp": 2000,
+    "huber_delta": 0.1,
+    "track_length_cap": 10,
+    "sigma_px": 2.0,
+}
+
 
 def load(path: Path) -> dict:
     config = deepcopy(DEFAULTS)
     supplied = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    if set(supplied) - set(config):
-        raise ValueError(f"Unknown PGSR keys: {set(supplied) - set(config)}")
+    extra = set(supplied) - set(config) - {"anchor", "validation_interval"}
+    if extra:
+        raise ValueError(f"Unknown PGSR keys: {extra}")
     for key, value in supplied.items():
         if key == "optimizer":
             if set(value) - set(config[key]):
                 raise ValueError("Unknown native optimization option")
             config[key].update(value)
+        elif key == "anchor":
+            if not isinstance(value, dict) or set(value) - set(ANCHOR_DEFAULTS):
+                raise ValueError("Unknown PGSR anchor options")
+            config[key] = {**ANCHOR_DEFAULTS, **value}
         else:
             config[key] = value
+    if "anchor" in config:
+        anchor = config["anchor"]
+        if (
+            anchor["mode"] not in ("uniform", "error", "track", "full", "shuffled")
+            or type(anchor["start"]) is not int or anchor["start"] < 0
+            or type(anchor["ramp"]) is not int or anchor["ramp"] < 1
+            or type(anchor["track_length_cap"]) is not int or anchor["track_length_cap"] < 2
+            or any(type(anchor[key]) not in (int, float) or not math.isfinite(anchor[key])
+                   for key in ("sigma_px", "huber_delta", "lambda_max"))
+            or anchor["lambda_max"] < 0 or anchor["sigma_px"] <= 0 or anchor["huber_delta"] <= 0
+            or (anchor["lambda_max"] > 0 and anchor["start"] < config["optimizer"]["single_view_weight_from_iter"])
+        ):
+            raise ValueError("Invalid PGSR sparse-anchor settings or plane-depth schedule")
+    if "validation_interval" in config and (
+        type(config["validation_interval"]) is not int or config["validation_interval"] < 1
+    ):
+        raise ValueError("PGSR validation interval must be a positive iteration count")
     if config["device"] != "cuda:0" or config["allow_cpu_fallback"]:
         raise ValueError("PGSR requires cuda:0; CPU fallback is prohibited")
     if config["resolution"] not in (1, 2, 4, 8) or config["iterations"] < 1:

@@ -1,13 +1,15 @@
 """PGSR inference reload, frozen held-out RGB metrics and geometry export contract."""
 from pathlib import Path
 from types import SimpleNamespace
-import json
+import logging
 import time
 
 import numpy as np
 
 from src.common.io import read_json, write_json, sha256
 from .config import ROOT
+
+LOG = logging.getLogger(__name__)
 
 
 def image(path, value):
@@ -16,7 +18,40 @@ def image(path, value):
     Image.fromarray(np.round(np.clip(value, 0, 1)*255).astype(np.uint8)).save(path)
 
 
-def evaluate(config, run: Path, environment: dict):
+def score_validation(model, data, pipe, background) -> dict:
+    """Measure frozen validation RGB with fixed exposure and native float metrics."""
+    import torch
+    from gaussian_renderer import render
+    from src.evaluation.rendering_metrics import Metrics
+
+    metric = Metrics(learned=False)
+    rows = []
+    with torch.no_grad():
+        for iid in data.ids["val"]:
+            camera = data.camera(iid)
+            target, _ = camera.get_image()
+            prediction = render(camera, model, pipe, background, app_model=None,
+                                return_plane=False, return_depth_normal=False)["render"].clamp(0, 1)
+            rows.append({"image_id": iid, **metric(prediction, target)})
+    if not rows or any(row["psnr"] is None for row in rows):
+        raise ValueError("Validation PSNR must be finite for every frozen view")
+    return {"split": "val", "views": rows, "exposure_fit": False,
+            "mean": {key: float(np.mean([row[key] for row in rows])) for key in ("psnr", "ssim")}}
+
+
+def record_validation(run: Path, pointer: dict, metrics: dict) -> None:
+    """Link validation scores to the exact full-state checkpoint and retain the best."""
+    iteration, digest = pointer["iteration"], pointer["sha256"]
+    report = {**metrics, "iteration": iteration, "checkpoint_sha256": digest}
+    write_json(run / "validation" / f"iteration_{iteration:06d}.json", report)
+    psnr = metrics["mean"]["psnr"]
+    best = run / "checkpoints/best.json"
+    if not best.is_file() or psnr > read_json(best)["mean_val_psnr"]:
+        write_json(best, {**pointer, "mean_val_psnr": psnr, "criterion": "mean frozen validation PSNR"})
+    LOG.info("validation iteration %d PSNR %.6f SSIM %.6f", iteration, psnr, metrics["mean"]["ssim"])
+
+
+def evaluate(config, run: Path, environment: dict, *, export_geometry=True):
     import torch
     from scene.gaussian_model import GaussianModel
     from gaussian_renderer import render
@@ -82,7 +117,10 @@ def evaluate(config, run: Path, environment: dict):
             for key in ("psnr", "ssim", "lpips")
         ):
             raise ValueError("Incomplete/nonfinite frozen held-out evaluation")
-        report = {"status":"SUCCESS", "method":"B2_PGSR", "iterations":result["iterations"],
+        report = {"status":"SUCCESS", "method":"B2_PGSR", "variant":config["variant"],
+                  "iterations":result["iterations"], "target_iterations":config["iterations"],
+                  "training_status":result["status"], "training_complete":result["iterations"]==config["iterations"],
+                  "checkpoint_sha256":result.get("checkpoint_sha256"),
                   "count":len(rows),"split":"test","resolution_divisor":config["resolution"],
                   "mean":{k:float(np.mean([r[k] for r in rows])) for k in ("psnr","ssim","lpips")},
                   "views":rows,"weight_hashes":metrics.weight_hashes,"test_exposure_fit":False,
@@ -91,6 +129,11 @@ def evaluate(config, run: Path, environment: dict):
                   "dataset_identity":data.identity}
         write_json(output / "rendering_metrics.json", report)
         del metrics
+        if not export_geometry:
+            result_report = {"status": "SUCCESS", "rendering": report["mean"], "geometry_views": 0,
+                             "ply_reload_verified": True, "training_status": result["status"]}
+            write_json(output / "result.json", result_report)
+            return result_report
         torch.cuda.empty_cache()
         geometry = []
         folder = output / "geometry"

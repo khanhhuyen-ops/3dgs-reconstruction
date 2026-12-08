@@ -1,14 +1,54 @@
 """Atomic PGSR-native state plus exposure optimizer, RNG, sampler and provenance."""
+import _codecs
 from pathlib import Path
 import random
+import threading
+import zipfile
 import numpy as np
 
 from src.common.io import read_json, write_json, sha256
 
+_LOAD_LOCK = threading.Lock()
+
+
+def load_full_state(path: Path, device: str = "cpu") -> dict:
+    """Read the project format using Torch's restricted deserializer."""
+    import torch
+    from torch.torch_version import TorchVersion
+
+    # The NumPy RNG tuple and per-group native scalars use these project dtypes.
+    allowed = [
+        np.core.multiarray._reconstruct, np.core.multiarray.scalar, np.ndarray,
+        np.dtype, TorchVersion, _codecs.encode,
+    ]
+    allowed.extend(type(np.dtype(dtype)) for dtype in (np.uint32, np.int32, np.int64, np.float32, np.float64))
+    # Require the modern torch.save layout before deserializing. In particular,
+    # ZIP checkpoints containing TorchScript must never dispatch to jit.load.
+    with zipfile.ZipFile(path) as archive:
+        records = archive.namelist()
+    members = [record.partition("/") for record in records]
+    if (len(set(records)) != len(records) or len({root for root, _, _ in members}) != 1
+            or not all(separator and (name in {"data.pkl", "version", "byteorder", ".data/serialization_id"}
+                                       or name.startswith("data/") and name[5:].isdigit())
+                       for _, separator, name in members)
+            or "data.pkl" not in {name for _, _, name in members}):
+        raise ValueError("Expected a native torch.save PGSR checkpoint archive")
+    # PyTorch 2.4.1 exposes the allowlist through these functions.
+    with _LOAD_LOCK:
+        previous = torch.serialization.get_safe_globals().copy()
+        torch.serialization.clear_safe_globals()
+        torch.serialization.add_safe_globals(allowed)
+        try:
+            return torch.load(path, map_location=device, weights_only=True, mmap=True)
+        finally:
+            torch.serialization.clear_safe_globals()
+            torch.serialization.add_safe_globals(previous)
+
 
 def inspect(path: Path, identity: dict | None = None) -> dict:
     import torch
-    data = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+
+    data = load_full_state(path)
     if data.get("schema") != "pgsr-full-checkpoint-v1":
         raise ValueError("Expected full PGSR checkpoint; B0/PLY cannot resume PGSR")
     if identity is not None and data["identity"] != identity:
@@ -65,7 +105,23 @@ def inspect(path: Path, identity: dict | None = None) -> dict:
             "active_sh_degree": capture[0], "full_state": True, "identity": data["identity"]}
 
 
-def save(run, model, app, iteration, sampler, identity, environment, config, optimizer_steps):
+def verified_pointer(run: Path, identity: dict, name: str = "latest.json") -> tuple[Path, dict]:
+    folder = run / "checkpoints"
+    pointer = read_json(folder / name)
+    iteration = pointer["iteration"]
+    if type(iteration) is not int or iteration < 1 or pointer["path"] != f"iteration_{iteration:06d}.pth":
+        raise ValueError("Unexpected PGSR checkpoint pointer")
+    path = folder / pointer["path"]
+    if path.parent.resolve() != path.resolve().parent or sha256(path) != pointer["sha256"]:
+        raise ValueError("Checkpoint pointer/hash mismatch")
+    inspected = inspect(path, identity)
+    if inspected != pointer["validation"] or inspected["iteration"] != iteration:
+        raise ValueError("PGSR checkpoint inspection disagrees with its pointer")
+    return path, pointer
+
+
+def save(run, model, app, iteration, sampler, identity, environment, config, optimizer_steps,
+         *, keep_checkpoints=False):
     import torch
     folder = run / "checkpoints"
     folder.mkdir(exist_ok=True)
@@ -85,24 +141,24 @@ def save(run, model, app, iteration, sampler, identity, environment, config, opt
     temporary = path.with_suffix(".tmp")
     with temporary.open("xb") as f:
         torch.save(payload, f)
+    inspection = inspect(temporary, identity)
+    digest = sha256(temporary)
     temporary.rename(path)
-    inspection = inspect(path, identity)
     write_json(folder / "latest.json", {"path": path.name, "iteration": iteration,
-                                        "sha256": sha256(path), "validation": inspection})
+                                        "sha256": digest, "validation": inspection})
     # Retain only this run's last two fully published checkpoints.
-    for older in sorted(folder.glob("iteration_*.pth"))[:-2]:
-        older.unlink()
+    if not keep_checkpoints:
+        best = read_json(folder / "best.json")["path"] if (folder / "best.json").exists() else None
+        for older in sorted(folder.glob("iteration_*.pth"))[:-2]:
+            if older.name != best:
+                older.unlink()
     return path
 
 
 def restore(run, model, app, options, identity, environment, train_ids):
     import torch
-    pointer = read_json(run / "checkpoints/latest.json")
-    path = run / "checkpoints" / pointer["path"]
-    if path.parent.resolve() != (run / "checkpoints").resolve() or sha256(path) != pointer["sha256"]:
-        raise ValueError("Checkpoint pointer/hash mismatch")
-    inspect(path, identity)
-    payload = torch.load(path, map_location="cuda:0", weights_only=False)
+    path, pointer = verified_pointer(run, identity)
+    payload = load_full_state(path, "cuda:0")
     if not set(payload["sampler_remaining_ids"]) <= set(train_ids):
         raise ValueError("Checkpoint sampler contains a held-out/nonexistent camera")
     # Build bytes may differ across OS/SM/compiler. Optimization/source/data identity
