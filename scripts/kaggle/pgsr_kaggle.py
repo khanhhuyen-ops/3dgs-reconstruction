@@ -10,6 +10,7 @@ import sys
 import time
 
 from src.common.io import fingerprint, read_json, sha256, write_json
+from .pgsr_diagnostics import StageDiagnostics, run_logged
 from .pgsr_inputs import bind_scene, copy_history, copy_pointer, has_scene, resume_source, stage_resume
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,27 +33,35 @@ CUDA_BOOTSTRAP = (
     "module = sys.argv.pop(1)\n"
     "runpy.run_module(module, run_name='__main__', alter_sys=True)\n"
 )
+SETUP_STAGES = ("source_identity", "input_mount", "environment_setup", "plot_dependencies",
+                "cuda_probe", "ssim_reference")
+RUN_STAGES = ("scene_verification", "configuration", "resume", "training", "checkpoint",
+              "gaussian_export", "evaluation", "png_scoring", "history", "loss_report", "mesh")
 
 
-def run_command(command, deadline):
+def run_command(command, deadline, *, log: Path | None = None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("The session deadline was reached before this stage could start")
-    subprocess.run([str(part) for part in command], cwd=ROOT, check=True, timeout=remaining)
+    arguments = [str(part) for part in command]
+    if log is None:
+        subprocess.run(arguments, cwd=ROOT, check=True, timeout=remaining)
+    else:
+        run_logged(arguments, ROOT, remaining, log)
 
 
 def cuda_command(module, *args):
     return [sys.executable, "-u", "-c", CUDA_BOOTSTRAP, module, *args]
 
 
-def fetch_ssim_reference(deadline):
+def fetch_ssim_reference(deadline, log: Path):
     reference = ROOT / "external/gaussian-splatting"
     if not reference.exists():
         reference.mkdir(parents=True)
-        run_command(["git", "-C", reference, "init", "-q"], deadline)
+        run_command(["git", "-C", reference, "init", "-q"], deadline, log=log)
         run_command(["git", "-C", reference, "fetch", "-q", "--depth=1", "--no-tags",
-                     "https://github.com/graphdeco-inria/gaussian-splatting.git", B0_REF], deadline)
-        run_command(["git", "-C", reference, "checkout", "-q", "--detach", B0_REF], deadline)
+                     "https://github.com/graphdeco-inria/gaussian-splatting.git", B0_REF], deadline, log=log)
+        run_command(["git", "-C", reference, "checkout", "-q", "--detach", B0_REF], deadline, log=log)
     revision = subprocess.check_output(["git", "-C", reference, "rev-parse", "HEAD"], text=True).strip()
     if revision != B0_REF:
         raise ValueError("B0 SSIM source revision differs from the pinned PNG evaluator reference")
@@ -65,50 +74,82 @@ def publish_summary(output: Path, summary: dict) -> None:
 
 
 def process_run(args, deadline):
+    diagnostics = StageDiagnostics(args.output)
+    summary = {"status": "FAILED", "scene": args.scene, "variant": args.variant,
+               "code_commit_sha": args.code_commit, "iteration": None, "training_complete": False}
+    try:
+        execute_run(args, deadline, diagnostics, summary)
+    except (Exception, KeyboardInterrupt) as exc:
+        if not any(stage["status"] == "FAILED" for stage in diagnostics.summary().values()):
+            diagnostics.failure("workflow", exc)
+        raise
+    finally:
+        diagnostics.skip_missing(RUN_STAGES, "A required earlier stage did not complete")
+        summary["stages"] = diagnostics.summary()
+        failures = [name for name, report in summary["stages"].items() if report["status"] == "FAILED"]
+        if not failures and summary["iteration"] is not None:
+            summary["status"] = "SUCCESS" if summary["training_complete"] else "PARTIAL_SESSION_BUDGET"
+        publish_summary(args.output, summary)
+    if failures:
+        reason = f"PGSR stage failures in {', '.join(failures)}. See {args.output / 'diagnostics'}"
+        if summary["iteration"] is None:
+            raise RuntimeError(reason)
+        # Keep successful artifacts available even if a later stage fails.
+        print(reason, file=sys.stderr, flush=True)
+
+
+def execute_run(args, deadline, diagnostics: StageDiagnostics, summary: dict):
     from src.pgsr.config import load
     from src.pgsr.runner import identity_for
 
     output = args.output
     pin = SCENES[args.scene]
     dataset_path = Path("datasets/kaggle/pgsr") / pin["dataset_id"]
-    package, readiness = bind_scene(args.input_root, ROOT / ".tools/pgsr_scene", ROOT / dataset_path, pin)
-    for name in ("scene.json", "metrics.json"):
-        shutil.copyfile(package / name, output / name)
-    write_json(output / "scene_verification.json", {**pin, "readiness": readiness})
+    with diagnostics.stage("scene_verification"):
+        package, readiness = bind_scene(args.input_root, ROOT / ".tools/pgsr_scene", ROOT / dataset_path, pin)
+        for name in ("scene.json", "metrics.json"):
+            shutil.copyfile(package / name, output / name)
+        write_json(output / "scene_verification.json", {**pin, "readiness": readiness})
 
-    profile = load(ROOT / "configs/training" / VARIANTS[args.variant])
-    profile.update(dataset=dataset_path.as_posix(), output_root="outputs/kaggle/B2_PGSR",
-                   checkpoint_interval=3000)
-    config_path = output / "resolved_config.json"
-    write_json(config_path, profile)
-    identity = identity_for(profile, {"metadata": sha256(ROOT / dataset_path / "metadata.json"),
-                                      "split": pin["split_hash"]})
-    request = {"schema": "pgsr-kaggle-run-v1", "scene": args.scene, "variant": args.variant,
-               "code_commit_sha": args.code_commit, "dataset_id": pin["dataset_id"],
-               "video_sha256": pin["video_sha256"], "scene_receipt_sha256": pin["receipt_sha256"],
-               "split_hash": pin["split_hash"], "config_sha256": fingerprint(profile)}
-    write_json(output / "training_input.json", request)
-    write_json(output / "identity.json", identity)
+    with diagnostics.stage("configuration") as receipt:
+        profile = load(ROOT / "configs/training" / VARIANTS[args.variant])
+        profile.update(dataset=dataset_path.as_posix(), output_root="outputs/kaggle/B2_PGSR",
+                       checkpoint_interval=3000)
+        config_path = output / "resolved_config.json"
+        write_json(config_path, profile)
+        expected = fingerprint(profile)
+        reloaded = fingerprint(load(config_path))
+        if reloaded != expected:
+            raise ValueError(f"Resolved JSON changes the runner configuration fingerprint: {expected} -> {reloaded}")
+        receipt["sha256"] = expected
+        identity = identity_for(profile, {"metadata": sha256(ROOT / dataset_path / "metadata.json"),
+                                          "split": pin["split_hash"]})
+        request = {"schema": "pgsr-kaggle-run-v1", "scene": args.scene, "variant": args.variant,
+                   "code_commit_sha": args.code_commit, "dataset_id": pin["dataset_id"],
+                   "video_sha256": pin["video_sha256"], "scene_receipt_sha256": pin["receipt_sha256"],
+                   "split_hash": pin["split_hash"], "config_sha256": expected}
+        write_json(output / "training_input.json", request)
+        write_json(output / "identity.json", identity)
+        summary.update(request, target_iterations=profile["iterations"])
 
     run = ROOT / profile["output_root"] / "run"
-    previous = resume_source(args.input_root, request, profile["iterations"]) if args.auto_resume else None
-    resumed = stage_resume(previous, run, identity, profile) if previous else None
+    with diagnostics.stage("resume") as receipt:
+        previous = resume_source(args.input_root, request, profile["iterations"]) if args.auto_resume else None
+        resumed = stage_resume(previous, run, identity, profile) if previous else None
+        summary["resume"] = {"iteration": resumed["iteration"], "sha256": resumed["sha256"]} if resumed else None
+        if not resumed:
+            receipt.update(status="SKIPPED", reason="Fresh run" if args.auto_resume else "Automatic resume disabled")
     train_cutoff = deadline - EXPORT_RESERVE
     runner = ["--config", config_path, "--run", run]
-    summary = {**request, "status": "FAILED", "target_iterations": profile["iterations"],
-               "iteration": None, "training_complete": False,
-               "resume": {"iteration": resumed["iteration"], "sha256": resumed["sha256"]} if resumed else None,
-               "stages": {}}
 
-    def stage(name, operation):
-        print(f"Running {name}", flush=True)
+    def attempt(name, operation):
         try:
-            value = operation()
-        except (Exception, KeyboardInterrupt) as exc:
-            summary["stages"][name] = {"status": "FAILED", "error": str(exc)}
-            print(f"{name} failed ({exc})", flush=True)
+            with diagnostics.stage(name) as receipt:
+                details = operation()
+                if isinstance(details, dict):
+                    receipt.update(details)
+        except (Exception, KeyboardInterrupt):
             return False
-        summary["stages"][name] = {"status": "SUCCESS", **(value or {})}
         return True
 
     def train():
@@ -121,23 +162,41 @@ def process_run(args, deadline):
         command = cuda_command("src.pgsr.runner", *runner, "--training-deadline", train_cutoff, "--keep-checkpoints")
         if resumed:
             command.append("--resume")
-        run_command(command, train_cutoff + 10 * 60)
+        run_command(command, train_cutoff + 10 * 60, log=diagnostics.log("training"))
+
+    def publish_training_failure():
+        manifest_path = run / "run_manifest.json"
+        if manifest_path.is_file():
+            manifest = read_json(manifest_path)
+            if manifest["status"] in ("INITIALIZING", "TRAINING"):
+                manifest["status"] = "INTERRUPTED"
+                write_json(manifest_path, manifest)
+            summary["training_status"] = manifest["status"]
+            shutil.copyfile(manifest_path, output / "run_manifest.json")
+        failure_path = run / "failure.json"
+        if failure_path.is_file():
+            failure = read_json(failure_path)
+            summary["training_failure"] = {key: failure[key] for key in ("iteration_in_progress", "reason")}
+            shutil.copyfile(failure_path, output / "training_failure.json")
+        log = run / "training.jsonl"
+        if log.is_file():
+            shutil.copyfile(log, diagnostics.directory / "training_attempt.jsonl")
 
     def publish_checkpoint():
+        run_identity_path = run / "identity.json"
+        actual = read_json(run_identity_path) if run_identity_path.is_file() else identity
+        if actual != identity:
+            differences = {key: {"expected": identity.get(key), "actual": actual.get(key)}
+                           for key in sorted(identity.keys() | actual.keys()) if identity.get(key) != actual.get(key)}
+            raise ValueError(f"PGSR checkpoint identity mismatch {differences}")
         latest = copy_pointer(run, output, identity)
         summary.update(iteration=latest["iteration"], checkpoint_sha256=latest["sha256"],
                        gaussians=latest["validation"]["gaussians"],
                        training_complete=latest["iteration"] == profile["iterations"])
         if (run / "run_manifest.json").is_file():
             manifest_path = run / "run_manifest.json"
-            manifest = read_json(manifest_path)
-            if summary["stages"]["training"]["status"] == "FAILED" and manifest["status"] in ("INITIALIZING", "TRAINING"):
-                manifest["status"] = "INTERRUPTED"
-                write_json(manifest_path, manifest)
-            summary["training_status"] = manifest["status"]
+            summary["training_status"] = read_json(manifest_path)["status"]
             shutil.copyfile(run / "run_manifest.json", output / "run_manifest.json")
-        if (run / "failure.json").is_file():
-            shutil.copyfile(run / "failure.json", output / "training_failure.json")
         return {"sha256": latest["sha256"]}
 
     def publish_history():
@@ -154,7 +213,8 @@ def process_run(args, deadline):
             shutil.copyfile(receipt, output / receipt.name)
 
     def export_ply():
-        run_command(cuda_command("src.pgsr.runner", *runner, "--stage", "export"), deadline - 15 * 60)
+        run_command(cuda_command("src.pgsr.runner", *runner, "--stage", "export"), deadline - 15 * 60,
+                    log=diagnostics.log("gaussian_export"))
         result_path = run / "training_result.json"
         result = read_json(result_path)
         folder = f"iteration_{summary['iteration']:06d}"
@@ -170,13 +230,12 @@ def process_run(args, deadline):
         shutil.copyfile(result_path, output / result_path.name)
 
     def evaluate():
-        try:
-            run_command(cuda_command("src.pgsr.runner", *runner, "--stage", "evaluate", "--rgb-only"),
-                        deadline - 5 * 60)
-            run_command(cuda_command("scripts.pgsr.score_png", "--run", run, "--comparisons"), deadline - 5 * 60)
-        finally:
-            if (run / "evaluation").is_dir():
-                shutil.copytree(run / "evaluation", output / "evaluation")
+        run_command(cuda_command("src.pgsr.runner", *runner, "--stage", "evaluate", "--rgb-only"),
+                    deadline - 5 * 60, log=diagnostics.log("evaluation"))
+
+    def score_png():
+        run_command(cuda_command("scripts.pgsr.score_png", "--run", run, "--comparisons"), deadline - 5 * 60,
+                    log=diagnostics.log("png_scoring"))
         metrics = read_json(run / "evaluation/rendering_metrics_png.json")
         if metrics["checkpoint_sha256"] != summary["checkpoint_sha256"]:
             raise ValueError("PNG metrics disagree with the active checkpoint")
@@ -189,11 +248,13 @@ def process_run(args, deadline):
 
     def losses():
         run_command([sys.executable, "-u", "-m", "scripts.kaggle.loss_report",
-                     output / "training.jsonl", output / "losses"], deadline - 60)
+                     output / "training.jsonl", output / "losses"], deadline - 60,
+                    log=diagnostics.log("loss_report"))
 
     def mesh():
-        run_command([sys.executable, "-m", "pip", "install", OPEN3D], deadline - 60)
-        run_command(cuda_command("src.pgsr.mesh", "--run", run, "--output", output / "mesh"), deadline - 60)
+        run_command([sys.executable, "-m", "pip", "install", OPEN3D], deadline - 60, log=diagnostics.log("mesh"))
+        run_command(cuda_command("src.pgsr.mesh", "--run", run, "--output", output / "mesh"), deadline - 60,
+                    log=diagnostics.log("mesh"))
         receipt = output / "mesh/mesh_metrics.json"
         metrics = read_json(receipt)
         metrics.update(scene=args.scene, video_sha256=pin["video_sha256"], split_hash=pin["split_hash"],
@@ -204,41 +265,41 @@ def process_run(args, deadline):
             "vertices", "faces", "components", "watertight", "integrated_train_views", "mesh_sha256", "bounds"
         )}
 
-    try:
-        stage("training", train)
-    finally:
-        if (run / "checkpoints/latest.json").is_file():
-            checkpoint_ok = stage("checkpoint", publish_checkpoint)
-            if checkpoint_ok:
-                # Evaluation takes precedence over visualization and meshing in the reserved window.
-                ply_ok = stage("gaussian_export", export_ply)
-                if ply_ok:
-                    stage("evaluation", evaluate)
-                stage("history", publish_history)
-                if (output / "training.jsonl").is_file():
-                    stage("loss_report", losses)
-                if not args.mesh:
-                    summary["stages"]["mesh"] = {"status": "DISABLED"}
-                elif not ply_ok:
-                    summary["stages"]["mesh"] = {"status": "SKIPPED_GAUSSIAN_EXPORT_FAILED"}
-                elif deadline - time.monotonic() < 12 * 60:
-                    summary["stages"]["mesh"] = {"status": "SKIPPED_SESSION_BUDGET"}
-                elif not stage("mesh", mesh):
-                    write_json(output / "mesh/mesh_metrics.json", {**summary["stages"]["mesh"],
-                               "checkpoint_sha256": summary["checkpoint_sha256"],
-                               "iteration": summary["iteration"], "training_status": summary["training_status"]})
+    if not attempt("training", train):
+        attempt("training_failure_evidence", publish_training_failure)
+    if not (run / "checkpoints/latest.json").is_file():
+        diagnostics.write("checkpoint", "FAILED", error="No checkpoint pointer was published by the runner")
+        diagnostics.skip_missing(RUN_STAGES, "No checkpoint is available for export")
+        return
+    if not attempt("checkpoint", publish_checkpoint):
+        diagnostics.skip_missing(RUN_STAGES, "Checkpoint verification failed")
+        return
+    # Evaluation takes precedence over visualization and meshing in the reserved window.
+    ply_ok = attempt("gaussian_export", export_ply)
+    if ply_ok:
+        if attempt("evaluation", evaluate):
+            attempt("png_scoring", score_png)
         else:
-            summary["stages"]["checkpoint"] = {"status": "FAILED", "error": "No verified checkpoint was published"}
-        failures = [name for name, report in summary["stages"].items() if report["status"] == "FAILED"]
-        if not failures:
-            summary["status"] = "SUCCESS" if summary["training_complete"] else "PARTIAL_SESSION_BUDGET"
-        publish_summary(output, summary)
-    if failures:
-        reason = f"PGSR stage failures in {', '.join(failures)}. See {output / 'run_summary.json'}"
-        if summary["iteration"] is None:
-            raise RuntimeError(reason)
-        # Allow Kaggle to publish the verified checkpoint and any successful stages.
-        print(reason, file=sys.stderr, flush=True)
+            diagnostics.write("png_scoring", "SKIPPED", reason="Held-out rendering failed")
+        if (run / "evaluation").is_dir():
+            attempt("evaluation_artifacts", lambda: shutil.copytree(run / "evaluation", output / "evaluation"))
+    else:
+        diagnostics.skip_missing(("evaluation", "png_scoring"), "Gaussian PLY export failed")
+    attempt("history", publish_history)
+    if (output / "training.jsonl").is_file():
+        attempt("loss_report", losses)
+    else:
+        diagnostics.write("loss_report", "SKIPPED", reason="Training history is unavailable")
+    if not args.mesh:
+        diagnostics.write("mesh", "DISABLED", reason="Mesh extraction disabled")
+    elif not ply_ok:
+        diagnostics.write("mesh", "SKIPPED_GAUSSIAN_EXPORT_FAILED", reason="Gaussian PLY export failed")
+    elif deadline - time.monotonic() < 12 * 60:
+        diagnostics.write("mesh", "SKIPPED_SESSION_BUDGET", reason="Less than 12 minutes remain")
+    elif not attempt("mesh", mesh):
+        write_json(output / "mesh/mesh_metrics.json", {**diagnostics.summary()["mesh"],
+                   "checkpoint_sha256": summary["checkpoint_sha256"],
+                   "iteration": summary["iteration"], "training_status": summary["training_status"]})
 
 
 def main():
@@ -263,6 +324,7 @@ def main():
         return
 
     args.output.mkdir(parents=True, exist_ok=False)
+    diagnostics = StageDiagnostics(args.output)
     os.environ.update(CUDA_VISIBLE_DEVICES="0", PYTORCH_CUDA_ALLOC_CONF=ALLOCATOR,
                       PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
     write_json(args.output / "runtime_policy.json", {
@@ -272,15 +334,21 @@ def main():
         "start_mesh_with_at_least_seconds": 12 * 60,
     })
     try:
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        if revision != args.code_commit:
-            raise ValueError("Checked-out PGSR source differs from the pinned code commit")
-        if not has_scene(args.input_root, SCENES[args.scene]):
-            raise FileNotFoundError(f"Attach {SCENES[args.scene]['slug']} in Kaggle Add Input")
+        with diagnostics.stage("source_identity"):
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            if revision != args.code_commit:
+                raise ValueError(f"Checked-out PGSR revision {revision} differs from {args.code_commit}")
+        with diagnostics.stage("input_mount"):
+            if not has_scene(args.input_root, SCENES[args.scene]):
+                raise FileNotFoundError(f"Attach {SCENES[args.scene]['slug']} in Kaggle Add Input")
         setup_deadline = deadline - EXPORT_RESERVE
-        run_command(["bash", ROOT / "scripts/kaggle_pgsr/setup_linux.sh"], setup_deadline)
+        with diagnostics.stage("environment_setup"):
+            run_command(["bash", ROOT / "scripts/kaggle_pgsr/setup_linux.sh"], setup_deadline,
+                        log=diagnostics.log("environment_setup"))
         python = ROOT / ".tools/pgsr_env/bin/python"
-        run_command([python, "-m", "pip", "install", MATPLOTLIB], setup_deadline)
+        with diagnostics.stage("plot_dependencies"):
+            run_command([python, "-m", "pip", "install", MATPLOTLIB], setup_deadline,
+                        log=diagnostics.log("plot_dependencies"))
         probe = (
             "from src.pgsr.native import initialize; "
             "from src.common.io import write_json; from pathlib import Path; import sys, torch; "
@@ -288,15 +356,24 @@ def main():
             "value = (torch.ones(2, device='cuda:0') * 3).sum().item(); assert value == 6; "
             "write_json(Path(sys.argv[1]), dict(environment, cuda_tensor_probe=value, code_commit_sha=sys.argv[2]))"
         )
-        run_command([python, "-c", probe, args.output / "environment.json", revision], setup_deadline)
-        fetch_ssim_reference(setup_deadline)
+        with diagnostics.stage("cuda_probe"):
+            run_command([python, "-c", probe, args.output / "environment.json", revision], setup_deadline,
+                        log=diagnostics.log("cuda_probe"))
+        with diagnostics.stage("ssim_reference"):
+            fetch_ssim_reference(setup_deadline, diagnostics.log("ssim_reference"))
         # Forward the parent's monotonic start explicitly for direct CLI invocations.
         run_command([python, "-u", "-m", "scripts.kaggle.pgsr_kaggle", *sys.argv[1:],
                      "--session-start", args.session_start, "--worker"], deadline)
     except (Exception, KeyboardInterrupt) as exc:
         if not (args.output / "run_summary.json").is_file():
+            failed = [name for name, report in diagnostics.summary().items() if report["status"] == "FAILED"]
+            if not failed:
+                diagnostics.failure("worker", exc)
+                failed = ["worker"]
+            diagnostics.skip_missing(SETUP_STAGES + RUN_STAGES, f"{failed[0]} failed")
             publish_summary(args.output, {"status": "FAILED", "scene": args.scene,
-                            "variant": args.variant, "code_commit_sha": args.code_commit, "error": str(exc)})
+                            "variant": args.variant, "code_commit_sha": args.code_commit,
+                            "error": diagnostics.summary()[failed[0]]["error"], "stages": diagnostics.summary()})
         raise
 
 

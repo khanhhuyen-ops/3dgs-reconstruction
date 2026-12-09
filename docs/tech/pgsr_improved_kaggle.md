@@ -129,3 +129,33 @@ The local RTX 3050 smoke used 160×90 images, eight training views and a separat
 as `PARTIAL_SESSION_BUDGET` and scored 20 held-out PNG pairs. PLY reload matched the
 reference RGB, depth and normals exactly in that run. The local Open3D wheel failed
 the CUDA gate. The full T4 schedule and its TSDF output await a saved Kaggle run.
+
+## Museum Kaggle version 1 failure
+
+The first saved run used `ours_v0_full` and code commit
+`e619d425595199e8b3ad8e06df224e44c2c89f41`. Its published outputs contain the
+configuration, environment, and failure summary. [Museum notebook](https://www.kaggle.com/code/vthkhnhhuyn/pgsr-improved-museum)
+
+| Stage | Version 1 outcome |
+| --- | --- |
+| Source, scene and CUDA | The pinned checkout, prepared Museum scene and Tesla T4 CUDA setup passed. |
+| Training | The last recorded step was 7,000 with 2,206,263 Gaussians. At geometry activation in step 7,001, `valid_geometry` raised `TypeError: '>' not supported between instances of 'Tensor' and 'str'`. |
+| Checkpoint publication | Verification reported `PGSR checkpoint optimization/data/source identity mismatch`. The saved version contains no checkpoint artifact. |
+| RGB evaluation, loss report and TSDF | Skipped after checkpoint publication failed. |
+
+The runner used PyYAML to reload a JSON configuration. Its implicit resolver changed
+`depth_epsilon` (`1e-06`), `normal_epsilon` and `ncc_variance_epsilon` (`1e-08`) from
+numbers into strings. The typed configuration and the runner configuration therefore
+had different fingerprints. Parsing the version 1 receipt as JSON reproduces its recorded
+configuration digest. The worker now checks the fingerprint before training, and the runner
+validates the tolerance types on entry. Checkpoint identity verification remains strict.
+
+The notebook prints a status for each stage. `output/diagnostics/` contains stage JSON records
+and streamed command logs with the failure message, traceback, exit code and recent subprocess
+output when available. `run_summary.json` lists the failed and skipped stages. Training failure
+receipts and the sampled attempt history are kept even if checkpoint verification fails.
+Use the version suffix to retrieve the original worker log.
+
+```powershell
+& ./.tools/kaggle_control/Scripts/kaggle.exe kernels logs vthkhnhhuyn/pgsr-improved-museum/1
+```

@@ -1,5 +1,6 @@
 """Versioned official-code PGSR profiles, with explicit project overrides."""
 from copy import deepcopy
+import json
 import math
 from pathlib import Path
 import yaml
@@ -56,7 +57,13 @@ ANCHOR_DEFAULTS = {
 
 def load(path: Path) -> dict:
     config = deepcopy(DEFAULTS)
-    supplied = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    source = path.read_text(encoding="utf-8")
+    # PyYAML's implicit resolver reads JSON literals such as 1e-06 as strings.
+    supplied = json.loads(source) if path.suffix.lower() == ".json" else yaml.safe_load(source)
+    if supplied is None:
+        supplied = {}
+    if not isinstance(supplied, dict):
+        raise ValueError("PGSR configuration must be a mapping")
     extra = set(supplied) - set(config) - {"anchor", "validation_interval"}
     if extra:
         raise ValueError(f"Unknown PGSR keys: {extra}")
@@ -71,6 +78,10 @@ def load(path: Path) -> dict:
             config[key] = {**ANCHOR_DEFAULTS, **value}
         else:
             config[key] = value
+    for key in ("depth_epsilon", "normal_epsilon", "ncc_variance_epsilon"):
+        value = config[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"PGSR {key} must be a finite positive number, got {value!r}")
     if "anchor" in config:
         anchor = config["anchor"]
         if (

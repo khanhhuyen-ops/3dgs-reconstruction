@@ -46,10 +46,12 @@ def notebook(code_commit: str) -> dict:
         It must have the same code commit and training configuration.
 
         Read `output/run_summary.json` for training progress, test RGB scores and mesh status.
+        See `output/diagnostics/` for the status, error details and command log of each stage.
         Comparison PNGs place the reference on the left and PGSR on the right.
     """)
     cell("code", "fetch-source", r'''
         import base64
+        import json
         import os
         from pathlib import Path
         import re
@@ -57,24 +59,13 @@ def notebook(code_commit: str) -> dict:
         import sys
         import tempfile
         import time
+        import traceback
 
         session_started = time.monotonic()
-        if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+\.git", REPO_URL):
-            raise ValueError("Use an HTTPS GitHub clone URL without embedded credentials")
-        if not re.fullmatch(r"[0-9a-f]{40}", CODE_COMMIT_SHA) or CODE_COMMIT_SHA == "0" * 40:
-            raise ValueError("The notebook requires a pinned project code commit")
-        project = Path(tempfile.mkdtemp(prefix="pgsr-kaggle-")) / "project"
-        subprocess.run(["git", "init", "-q", str(project)], check=True)
-        git = ["git", "-C", str(project)]
-        fetch = [*git, "-c", "credential.helper=", "fetch", "-q", "--depth=1", "--no-tags",
-                 REPO_URL, CODE_COMMIT_SHA]
-        fetch_env = {key: value for key, value in os.environ.items()
-                     if not key.startswith(("GIT_TRACE", "GIT_CONFIG_"))
-                     and key not in {"GIT_CURL_VERBOSE", "GIT_ASKPASS"}}
-        fetch_env.update(GIT_TERMINAL_PROMPT="0")
 
-        def fetch_commit():
-            public = subprocess.run(fetch, env=fetch_env, capture_output=True, timeout=600)
+        def fetch_commit(fetch, fetch_env):
+            public = subprocess.run(fetch, env=fetch_env, capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=600)
             if public.returncode == 0:
                 return
             try:
@@ -83,8 +74,11 @@ def notebook(code_commit: str) -> dict:
             except Exception:
                 token = None
             if not token:
+                detail = public.stderr.strip().splitlines()
+                reason = detail[-1] if detail else "GitHub returned no error text"
                 raise RuntimeError(
-                    "GitHub fetch failed. Enable Kaggle Internet and verify the pinned commit. "
+                    f"GitHub fetch exited with code {public.returncode}. {reason}. "
+                    "Enable Kaggle Internet and verify the pinned commit. "
                     "For a private repository, grant this notebook access to the GITHUB_TOKEN secret."
                 )
             header = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -95,14 +89,48 @@ def notebook(code_commit: str) -> dict:
                 "GIT_CONFIG_VALUE_0": f"Authorization: Basic {header}",
             })
             if private.returncode:
-                raise RuntimeError("Private GitHub fetch failed. Check that GITHUB_TOKEN can read this repository.")
+                raise RuntimeError(
+                    f"Private GitHub fetch exited with code {private.returncode}. "
+                    "Check that GITHUB_TOKEN can read this repository."
+                )
 
-        fetch_commit()
-        subprocess.run([*git, "checkout", "-q", "--detach", CODE_COMMIT_SHA], check=True)
-        actual = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-        if actual != CODE_COMMIT_SHA:
-            raise RuntimeError("GitHub checkout does not match the pinned code commit")
-        print(f"Project code {actual}")
+        def checkout_project():
+            if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+\.git", REPO_URL):
+                raise ValueError("Use an HTTPS GitHub clone URL without embedded credentials")
+            if not re.fullmatch(r"[0-9a-f]{40}", CODE_COMMIT_SHA) or CODE_COMMIT_SHA == "0" * 40:
+                raise ValueError("The notebook requires a pinned project code commit")
+            destination = Path(tempfile.mkdtemp(prefix="pgsr-kaggle-")) / "project"
+            subprocess.run(["git", "init", "-q", str(destination)], check=True)
+            git = ["git", "-C", str(destination)]
+            fetch = [*git, "-c", "credential.helper=", "fetch", "-q", "--depth=1", "--no-tags",
+                     REPO_URL, CODE_COMMIT_SHA]
+            fetch_env = {key: value for key, value in os.environ.items()
+                         if not key.startswith(("GIT_TRACE", "GIT_CONFIG_"))
+                         and key not in {"GIT_CURL_VERBOSE", "GIT_ASKPASS"}}
+            fetch_env.update(GIT_TERMINAL_PROMPT="0")
+            fetch_commit(fetch, fetch_env)
+            subprocess.run([*git, "checkout", "-q", "--detach", CODE_COMMIT_SHA], check=True)
+            actual = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            if actual != CODE_COMMIT_SHA:
+                raise RuntimeError(f"Checked-out GitHub revision {actual} differs from {CODE_COMMIT_SHA}")
+            print(f"[source_checkout] SUCCESS {actual}", flush=True)
+            return destination
+
+        print("[source_checkout] RUNNING", flush=True)
+        try:
+            project = checkout_project()
+        except (Exception, KeyboardInterrupt) as exc:
+            print(f"[source_checkout] FAILED — {type(exc).__name__}: {exc}", flush=True)
+            working = Path("/kaggle/working")
+            if working.is_dir():
+                diagnostics = working / "output" / "diagnostics"
+                diagnostics.mkdir(parents=True, exist_ok=True)
+                report = {"stage": "source_checkout", "status": "FAILED",
+                          "error_type": type(exc).__name__, "error": str(exc),
+                          "traceback": traceback.format_exc()}
+                (diagnostics / "source_checkout.json").write_text(json.dumps(report, indent=2) + "\n",
+                                                                   encoding="utf-8")
+            raise
     ''')
     cell("code", "run", """
         command = [
@@ -118,8 +146,12 @@ def notebook(code_commit: str) -> dict:
                               stderr=subprocess.STDOUT, text=True, errors="replace") as process:
             for line in process.stdout:
                 print(line, end="", flush=True)
-            if process.wait():
-                raise RuntimeError("PGSR run failed. See the stage output and output/run_summary.json.")
+            code = process.wait()
+            if code:
+                raise RuntimeError(
+                    f"PGSR workflow exited with code {code}. "
+                    "See output/diagnostics/ and output/run_summary.json."
+                )
     """)
     return {"cells": cells, "metadata": {
         "accelerator": "GPU",

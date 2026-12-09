@@ -14,8 +14,41 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.kaggle import pgsr_kaggle as workflow
 from scripts.kaggle.build_pgsr_improved_notebook import notebook
+from scripts.kaggle.pgsr_diagnostics import LoggedCommandError, StageDiagnostics, run_logged
 from scripts.kaggle.pgsr_inputs import resume_source, unpack_scene
-from src.common.io import read_json, sha256, write_json
+from src.common.io import fingerprint, read_json, sha256, write_json
+from src.pgsr.config import load
+
+
+def test_resolved_json_preserves_geometry_parameters_and_checkpoint_fingerprint(tmp_path):
+    config = load(ROOT / "configs/training/pgsr_ours_v0_ablation_a4.yaml")
+    path = tmp_path / "resolved_config.json"
+    write_json(path, config)
+    assert "1e-06" in path.read_text(encoding="utf-8")
+    restored = load(path)
+    for key in ("depth_epsilon", "normal_epsilon", "ncc_variance_epsilon"):
+        assert type(restored[key]) is float
+    assert fingerprint(restored) == fingerprint(config)
+    write_json(path, {**config, "depth_epsilon": "1e-06"})
+    with pytest.raises(ValueError, match=r"depth_epsilon.*'1e-06'"):
+        load(path)
+
+
+def test_failed_child_preserves_specific_error_exit_code_and_transcript(tmp_path, capsys):
+    diagnostics = StageDiagnostics(tmp_path)
+    script = "import sys; print('step 7000', flush=True); raise TypeError('invalid depth tolerance')"
+    with pytest.raises(LoggedCommandError, match="TypeError: invalid depth tolerance"):
+        with diagnostics.stage("training"):
+            run_logged([sys.executable, "-B", "-c", script], tmp_path, 10, diagnostics.log("training"))
+
+    receipt = read_json(tmp_path / "diagnostics/training.json")
+    assert receipt["status"] == "FAILED"
+    assert receipt["exit_code"] == 1
+    assert "TypeError: invalid depth tolerance" in receipt["error"]
+    assert "TypeError: invalid depth tolerance" in receipt["output_tail"][-1]
+    log = (tmp_path / receipt["log"]).read_text(encoding="utf-8")
+    assert "step 7000" in log and "TypeError: invalid depth tolerance" in log
+    assert "[training] FAILED" in capsys.readouterr().out
 
 
 def test_resume_selects_latest_exact_request_and_rejects_ambiguous_latest(tmp_path):
@@ -47,8 +80,8 @@ def test_scene_archive_rejects_traversal_before_extraction(tmp_path):
     assert not (tmp_path / "scene").exists()
 
 
-@pytest.mark.parametrize("fail_training", [False, True])
-def test_partial_checkpoint_reaches_png_scoring_even_if_training_exits_nonzero(tmp_path, monkeypatch, fail_training):
+@pytest.mark.parametrize("failure", [None, "training", "checkpoint", "png_scoring"])
+def test_partial_checkpoint_diagnostics_and_postprocessing(tmp_path, monkeypatch, failure):
     project = tmp_path / "project"
     package = tmp_path / "package"
     output = tmp_path / "output"
@@ -73,16 +106,22 @@ def test_partial_checkpoint_reaches_png_scoring_even_if_training_exits_nonzero(t
         return pointer
 
     calls = []
-    status = "BLOCKED_RESOURCE" if fail_training else "PARTIAL_SESSION_BUDGET"
+    training_failed = failure in ("training", "checkpoint")
+    status = "BLOCKED_RESOURCE" if training_failed else "PARTIAL_SESSION_BUDGET"
 
-    def fake_subprocess(command, _deadline):
+    def fake_subprocess(command, _deadline, *, log=None):
         module = command[4]
         pts = run / "point_cloud/iteration_018000"
         if module == "src.pgsr.runner" and "--stage" not in command:
             calls.append("train")
             write_json(run / "checkpoints/latest.json", pointer)
             write_json(run / "run_manifest.json", {"status": status})
-            if fail_training:
+            if training_failed:
+                write_json(run / "failure.json", {"reason": "Geometry activation failed",
+                                                    "iteration_in_progress": 7001})
+                if failure == "checkpoint":
+                    write_json(run / "identity.json", {**read_json(output / "identity.json"), "config": "different"})
+                    (run / "training.jsonl").write_text('{"iteration":7000}\n', encoding="utf-8")
                 raise RuntimeError("CUDA resource stop after checkpoint publication")
         elif module == "src.pgsr.runner" and command[-1] == "export":
             calls.append("export")
@@ -97,6 +136,8 @@ def test_partial_checkpoint_reaches_png_scoring_even_if_training_exits_nonzero(t
         else:
             assert module == "scripts.pgsr.score_png"
             calls.append("score_png")
+            if failure == "png_scoring":
+                raise RuntimeError("PNG parity failed for image 41")
             write_json(run / "evaluation/rendering_metrics_png.json", {
                 "checkpoint_sha256": pointer["sha256"], "training_status": status,
                 "count": 20, "mean": {"psnr": 15.0, "ssim": 0.5, "lpips": 0.3},
@@ -107,14 +148,53 @@ def test_partial_checkpoint_reaches_png_scoring_even_if_training_exits_nonzero(t
     monkeypatch.setattr(workflow, "run_command", fake_subprocess)
     args = SimpleNamespace(output=output, input_root=tmp_path, scene="museum", variant="b2_baseline",
                            code_commit="a" * 40, auto_resume=False, mesh=False)
+    if failure == "checkpoint":
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            workflow.process_run(args, time.monotonic() + 3600)
+        summary = read_json(output / "run_summary.json")
+        assert calls == ["train"]
+        assert summary["iteration"] is None
+        assert "identity mismatch" in summary["stages"]["checkpoint"]["error"]
+        assert summary["stages"]["evaluation"]["status"] == "SKIPPED"
+        assert summary["training_failure"]["iteration_in_progress"] == 7001
+        assert (output / "training_failure.json").is_file()
+        assert (output / "diagnostics/training_attempt.jsonl").is_file()
+        return
+
     workflow.process_run(args, time.monotonic() + 3600)
     assert calls == ["train", "export", "evaluate", "score_png"]
     summary = read_json(output / "run_summary.json")
-    assert summary["status"] == ("FAILED" if fail_training else "PARTIAL_SESSION_BUDGET")
+    assert summary["status"] == ("FAILED" if failure else "PARTIAL_SESSION_BUDGET")
     assert summary["training_status"] == status
     assert summary["iteration"] == pointer["iteration"] and summary["training_complete"] is False
+    if failure == "png_scoring":
+        assert summary["stages"]["evaluation"]["status"] == "SUCCESS"
+        assert summary["stages"]["png_scoring"]["error"] == "PNG parity failed for image 41"
+        assert (output / "evaluation/reload_validation.json").is_file()
+        return
     assert summary["held_out_rgb"]["views"] == 20
     assert read_json(output / "evaluation/rendering_metrics_png.json")["training_status"] == status
+
+
+def test_bootstrap_failure_reports_later_stages_as_skipped(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    revision = "f" * 40
+    monkeypatch.setattr(sys, "argv", ["pgsr", "--scene", "museum", "--variant", "ours_v0_full",
+                                   "--code-commit", revision, "--output", str(output)])
+    monkeypatch.setattr(workflow.subprocess, "check_output", lambda *args, **kwargs: revision)
+    monkeypatch.setattr(workflow, "has_scene", lambda *args: True)
+
+    def failed_setup(*args, **kwargs):
+        raise RuntimeError("Pinned CUDA compiler failed")
+
+    monkeypatch.setattr(workflow, "run_command", failed_setup)
+    with pytest.raises(RuntimeError, match="Pinned CUDA compiler failed"):
+        workflow.main()
+    summary = read_json(output / "run_summary.json")
+    assert summary["stages"]["environment_setup"]["error"] == "Pinned CUDA compiler failed"
+    assert summary["stages"]["training"] == {"status": "SKIPPED", "reason": "environment_setup failed"}
+    assert "RuntimeError: Pinned CUDA compiler failed" in read_json(
+        output / "diagnostics/environment_setup.json")["traceback"]
 
 
 def test_generated_notebook_valid_and_deterministic():
