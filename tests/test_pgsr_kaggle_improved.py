@@ -14,10 +14,49 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.kaggle import pgsr_kaggle as workflow
 from scripts.kaggle.build_pgsr_improved_notebook import notebook
+from scripts.kaggle.loss_report import export as export_losses
 from scripts.kaggle.pgsr_diagnostics import LoggedCommandError, StageDiagnostics, run_logged
 from scripts.kaggle.pgsr_inputs import resume_source, unpack_scene
 from src.common.io import fingerprint, read_json, sha256, write_json
 from src.pgsr.config import load
+
+
+def test_loss_report_prints_sampled_phases_and_retains_missing_values(tmp_path):
+    pytest.importorskip("matplotlib")
+    config = load(ROOT / "configs/training/pgsr_ours_v0_ablation_a4.yaml")
+    history = tmp_path / "training.jsonl"
+    with history.open("w", encoding="utf-8") as stream:
+        for iteration, raw_anchor, weight in ((7000, 0, 0), (7100, 0.2, 0.0025),
+                                               (8000, 0.3, 0.025), (9000, 0.1, 0.05)):
+            weighted_anchor = raw_anchor * weight
+            stream.write(json.dumps({"iteration": iteration, "losses": {
+                "total": 0.1 + weighted_anchor,
+                "raw": {"rgb": 0.1, "anchor": raw_anchor},
+                "weighted": {"rgb": 0.1, "anchor": weighted_anchor},
+                "coefficients": {"rgb": 1.0, "anchor": weight},
+                "photometric": {"l1_selected": 0.08, "l1_appearance": 0.08 if iteration < 8000 else None},
+                "coverage": {"anchor_active_pixels": 5 if weight else 0},
+            }}) + "\n")
+
+    destination = tmp_path / "losses"
+    report = export_losses(history, destination, config=config, scope="verified-checkpoint",
+                           training_status="PARTIAL_SESSION_BUDGET", checkpoint_iteration=9100)
+    assert report["observations"] == 4 and report["last_iteration"] == 9000
+    assert [(phase["first_iteration"], phase["last_iteration"]) for phase in report["phases"]] == [
+        (7000, 7000), (7100, 8000), (9000, 9000)
+    ]
+    ramp = report["phases"][1]
+    assert "anchor ramp" in ramp["phase"]
+    assert ramp["components"]["anchor"]["raw"]["mean"] == pytest.approx(0.25)
+    assert ramp["components"]["anchor"]["weighted"]["mean"] == pytest.approx(0.004)
+    assert ramp["photometric"]["l1_appearance"] == {"mean": 0.08, "observations": 1, "last": None}
+    assert report["phases"][0]["coverage"]["anchor_active_pixels"]["last"] == 0
+    text = (destination / "loss_report.txt").read_text(encoding="utf-8")
+    assert "PARTIAL_SESSION_BUDGET" in text and "NOT RECORDED" in text and "Weighted mean" in text
+    assert (destination / "loss_curves.png").stat().st_size > 0
+    with pytest.raises(ValueError, match="beyond the verified checkpoint"):
+        export_losses(history, tmp_path / "invalid", config=config,
+                      scope="verified-checkpoint", checkpoint_iteration=8000)
 
 
 def test_resolved_json_preserves_geometry_parameters_and_checkpoint_fingerprint(tmp_path):
@@ -110,6 +149,13 @@ def test_partial_checkpoint_diagnostics_and_postprocessing(tmp_path, monkeypatch
     status = "BLOCKED_RESOURCE" if training_failed else "PARTIAL_SESSION_BUDGET"
 
     def fake_subprocess(command, _deadline, *, log=None):
+        if command[2:4] == ["-m", "scripts.kaggle.loss_report"]:
+            calls.append("loss_report")
+            assert command[command.index("--scope") + 1] == "training-attempt"
+            write_json(command[5] / "loss_summary.json", {
+                "scope": "training-attempt", "observations": 1, "first_iteration": 7000, "last_iteration": 7000,
+            })
+            return
         module = command[4]
         pts = run / "point_cloud/iteration_018000"
         if module == "src.pgsr.runner" and "--stage" not in command:
@@ -152,11 +198,12 @@ def test_partial_checkpoint_diagnostics_and_postprocessing(tmp_path, monkeypatch
         with pytest.raises(RuntimeError, match="checkpoint"):
             workflow.process_run(args, time.monotonic() + 3600)
         summary = read_json(output / "run_summary.json")
-        assert calls == ["train"]
+        assert calls == ["train", "loss_report"]
         assert summary["iteration"] is None
         assert "identity mismatch" in summary["stages"]["checkpoint"]["error"]
         assert summary["stages"]["evaluation"]["status"] == "SKIPPED"
         assert summary["training_failure"]["iteration_in_progress"] == 7001
+        assert summary["training_loss_report"]["scope"] == "training-attempt"
         assert (output / "training_failure.json").is_file()
         assert (output / "diagnostics/training_attempt.jsonl").is_file()
         return

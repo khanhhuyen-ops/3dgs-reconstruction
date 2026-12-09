@@ -47,6 +47,8 @@ def notebook(code_commit: str) -> dict:
 
         Read `output/run_summary.json` for training progress, test RGB scores and mesh status.
         See `output/diagnostics/` for the status, error details and command log of each stage.
+        Training prints the raw and weighted loss at each sampled step and a phase-by-phase
+        breakdown in `output/losses/loss_report.txt`. The corresponding CSV retains the sampled rows.
         Comparison PNGs place the reference on the left and PGSR on the right.
     """)
     cell("code", "fetch-source", r'''

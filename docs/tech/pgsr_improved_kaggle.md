@@ -124,6 +124,22 @@ The main files under `/kaggle/working/output` are `run_summary.json`, `environme
 with `mesh.ply` on successful extraction. Checkpoint and PLY SHA-256 digests identify
 the exact model used for the reported evaluation.
 
+### Training loss evidence
+
+The live PGSR log prints raw and weighted loss terms every 100 steps and at the segment
+stop. After training, the notebook prints the same phase-by-phase table it saves as
+`losses/loss_report.txt`. The text and `loss_summary.json` show mean and last sampled
+values for the total, RGB, flattening, single-view normal, multi-view geometry, NCC and
+anchor losses. Selected L1, appearance L1 and `1 - SSIM` describe the RGB term. Anchor
+and geometry coverage use the recorded observation counts. The resolved profile sets
+the warm-up, densification, geometry and anchor-ramp boundaries. Reported step ranges
+and means use the sampled rows. Missing measurements are marked `NOT RECORDED`.
+
+`loss_history.csv` retains the sampled values and coefficients and `loss_curves.png`
+plots the total and weighted terms. A successful checkpoint export limits the report
+to its verified history. A failed checkpoint export with recorded losses produces a
+`training-attempt` report with the training status and the last recorded step.
+
 The local RTX 3050 smoke used 160×90 images, eight training views and a separate
 28-step schedule. A forced budget stop after restoring step 14 published step 15
 as `PARTIAL_SESSION_BUDGET` and scored 20 held-out PNG pairs. PLY reload matched the
@@ -142,6 +158,11 @@ configuration, environment, and failure summary. [Museum notebook](https://www.k
 | Training | The last recorded step was 7,000 with 2,206,263 Gaussians. At geometry activation in step 7,001, `valid_geometry` raised `TypeError: '>' not supported between instances of 'Tensor' and 'str'`. |
 | Checkpoint publication | Verification reported `PGSR checkpoint optimization/data/source identity mismatch`. The saved version contains no checkpoint artifact. |
 | RGB evaluation, loss report and TSDF | Skipped after checkpoint publication failed. |
+
+The v1 console contains 70 loss samples from steps 100–7,000. At step 7,000 the total
+was `0.087692596`, with weighted RGB `0.0876857415` and weighted flattening
+`0.00000685457593`. The geometry, NCC and anchor terms were still inactive at that
+sample. The console replay uses the displayed precision of each recorded value.
 
 The runner used PyYAML to reload a JSON configuration. Its implicit resolver changed
 `depth_epsilon` (`1e-06`), `normal_epsilon` and `ncc_variance_epsilon` (`1e-08`) from

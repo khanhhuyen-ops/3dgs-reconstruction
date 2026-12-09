@@ -246,10 +246,32 @@ def execute_run(args, deadline, diagnostics: StageDiagnostics, summary: dict):
         write_json(point_folder / "validation.json", {**validation, "status": reload_report["status"],
                    "ply_reload_max_abs_errors": reload_report["max_abs_errors"]})
 
-    def losses():
-        run_command([sys.executable, "-u", "-m", "scripts.kaggle.loss_report",
-                     output / "training.jsonl", output / "losses"], deadline - 60,
-                    log=diagnostics.log("loss_report"))
+    def publish_loss_report():
+        history = output / "training.jsonl"
+        scope = "verified-checkpoint"
+        if not history.is_file():
+            scope = "training-attempt"
+            history = diagnostics.directory / "training_attempt.jsonl"
+            if not history.is_file():
+                history = run / "training.jsonl"
+        if not history.is_file():
+            diagnostics.write("loss_report", "SKIPPED", reason="Training history is unavailable")
+            return
+
+        def losses():
+            destination = output / "losses"
+            command = [sys.executable, "-u", "-m", "scripts.kaggle.loss_report", history, destination,
+                       "--config", config_path, "--scope", scope,
+                       "--training-status", summary.get("training_status", "NOT RECORDED")]
+            if summary["iteration"] is not None:
+                command.extend(["--checkpoint-iteration", summary["iteration"]])
+            run_command(command, deadline - 60, log=diagnostics.log("loss_report"))
+            receipt = read_json(destination / "loss_summary.json")
+            summary["training_loss_report"] = {key: receipt[key] for key in (
+                "scope", "observations", "first_iteration", "last_iteration"
+            )}
+
+        attempt("loss_report", losses)
 
     def mesh():
         run_command([sys.executable, "-m", "pip", "install", OPEN3D], deadline - 60, log=diagnostics.log("mesh"))
@@ -269,9 +291,11 @@ def execute_run(args, deadline, diagnostics: StageDiagnostics, summary: dict):
         attempt("training_failure_evidence", publish_training_failure)
     if not (run / "checkpoints/latest.json").is_file():
         diagnostics.write("checkpoint", "FAILED", error="No checkpoint pointer was published by the runner")
+        publish_loss_report()
         diagnostics.skip_missing(RUN_STAGES, "No checkpoint is available for export")
         return
     if not attempt("checkpoint", publish_checkpoint):
+        publish_loss_report()
         diagnostics.skip_missing(RUN_STAGES, "Checkpoint verification failed")
         return
     # Evaluation takes precedence over visualization and meshing in the reserved window.
@@ -286,10 +310,7 @@ def execute_run(args, deadline, diagnostics: StageDiagnostics, summary: dict):
     else:
         diagnostics.skip_missing(("evaluation", "png_scoring"), "Gaussian PLY export failed")
     attempt("history", publish_history)
-    if (output / "training.jsonl").is_file():
-        attempt("loss_report", losses)
-    else:
-        diagnostics.write("loss_report", "SKIPPED", reason="Training history is unavailable")
+    publish_loss_report()
     if not args.mesh:
         diagnostics.write("mesh", "DISABLED", reason="Mesh extraction disabled")
     elif not ply_ok:
